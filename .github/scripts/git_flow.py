@@ -1,4 +1,5 @@
 """A GitHub Action that enforces and assists with GitFlow."""
+
 import json
 import logging
 import os
@@ -8,8 +9,8 @@ import nltk
 from fastcore.net import HTTP401UnauthorizedError, HTTP403ForbiddenError
 from ghapi.all import GhApi
 
-__version__ = '1.0.8'
-api = GhApi()
+__version__ = '1.1.2'
+api = GhApi(sync=True)
 
 
 class PullRequest:
@@ -19,10 +20,10 @@ class PullRequest:
     Attributes
     ----------
     base_branch : str
-        The base branch that is being merged into.
+        The base branch that is being merged into (e.g. "develop").
 
     head_branch : str
-        The branch being merged from in the pull request.
+        The branch being merged from in the pull request (e.g. "bugfix/foo").
     """
 
     def __init__(self) -> None:
@@ -49,27 +50,35 @@ class GitFlow:
         The prefix to be applied to version tags.
     release_candidate : str
         The name of the next release.
+    post_release_pr_assignees : str
+        Comma-separated GitHub usernames to assign to post-release or hotfix
+        pull requests.
     prefixes : tuple
         The prefixes for the feature, bugfix, release, hotfix and support
         branches respectively.
     """
 
-    def __init__(self, main_branch: str, develop_branch: str, version_tag_prefix: str, release_candidate: str,
-                 *prefixes: tuple) -> None:
+    def __init__(
+        self,
+        main_branch: str,
+        develop_branch: str,
+        version_tag_prefix: str,
+        release_candidate: str,
+        post_release_pr_assignees: str,
+        *prefixes: tuple,
+    ) -> None:
         """Create a GitFlow object."""
-        self._branch = {
-            'main': None,
-            'develop': None
-        }
+        self._branch = {'main': None, 'develop': None}
 
         self._prefix = {
             'feature': None,
             'bugfix': None,
             'release': None,
             'hotfix': None,
-            'support': None
+            'support': None,
         }
 
+        self._post_release_pr_assignees = []
         self._status = None
 
         self._logger = None
@@ -86,7 +95,7 @@ class GitFlow:
             bugfix_prefix,
             release_prefix,
             hotfix_prefix,
-            support_prefix
+            support_prefix,
         ) = prefixes
         self.feature_branch_prefix(feature_prefix)
         self.bugfix_branch_prefix(bugfix_prefix)
@@ -95,6 +104,7 @@ class GitFlow:
         self.support_branch_prefix(support_prefix)
         self.version_tag_prefix(version_tag_prefix)
         self.release_candidate(release_candidate)
+        self.post_release_pr_assignees(post_release_pr_assignees)
 
         event_name = os.getenv('GITHUB_EVENT_NAME', 'push')
         self.event_name(event_name)
@@ -123,7 +133,7 @@ class GitFlow:
 
         self.active_branch(active_branch_name)
 
-    def active_branch(self, active_branch: str = None) -> str:
+    def active_branch(self, active_branch: str | None = None) -> str:
         """
         Get or set the active branch name.
 
@@ -145,7 +155,7 @@ class GitFlow:
 
         return self._active_branch
 
-    def branch_prefix(self, branch_type: str, prefix: str = None) -> str:
+    def branch_prefix(self, branch_type: str, prefix: str | None = None) -> str:
         """
         Get or set the prefix for the specified branch type.
 
@@ -163,7 +173,7 @@ class GitFlow:
         """
         logger = self.logger()
 
-        if branch_type not in self._prefix.keys():
+        if branch_type not in self._prefix:
             logger.error(f'Unknown branch type "{branch_type}".')
             sys.exit(1)
 
@@ -173,7 +183,7 @@ class GitFlow:
 
         return self._prefix[branch_type]
 
-    def bugfix_branch_prefix(self, bugfix_branch_prefix: str = None) -> str:
+    def bugfix_branch_prefix(self, bugfix_branch_prefix: str | None = None) -> str:
         """
         Get or set the bugfix branch prefix.
 
@@ -208,11 +218,13 @@ class GitFlow:
 
         if self.active_branch().startswith(self.hotfix_branch_prefix()):
             valid_base_branches = [self.main_branch_name()]
-
-            if pull_request.base_branch.startswith(self.support_branch_prefix()):
-                valid_base_branches.append(pull_request.base_branch)
         elif self.active_branch().startswith(self.release_branch_prefix()):
             valid_base_branches = [self.main_branch_name()]
+        elif self.active_branch().startswith(self.support_branch_prefix()):
+            branch_seperator = '/'
+            items = self.active_branch().split(branch_seperator)
+
+            valid_base_branches = [branch_seperator.join(items[0:1]) + branch_seperator + items[1]]
 
         logger.debug(f'Valid base branches are "{", ".join(valid_base_branches)}".')
 
@@ -220,7 +232,7 @@ class GitFlow:
             logger.error(f'Base branch "{pull_request.base_branch}" is not suitable for "{pull_request.head_branch}".')
             self.status(False)
 
-        self.check_release_names()
+        return self.check_release_names()
 
     def check_branch_name(self) -> bool:
         """
@@ -236,12 +248,22 @@ class GitFlow:
         if branch_name in [self.main_branch_name(), self.develop_branch_name()]:
             return True
 
+        if branch_name.startswith(self.support_branch_prefix()):
+            items = branch_name.split('/')
+            item_count = len(items)
+
+            if item_count == 2:
+                return True
+            elif item_count == 4 and items[2] == 'hotfix':
+                return True
+            else:
+                return False
+
         prefixes = [
             self._prefix['feature'],
             self._prefix['bugfix'],
             self._prefix['release'],
             self._prefix['hotfix'],
-            self._prefix['support']
         ]
         return any(branch_name.startswith(prefix) for prefix in prefixes if prefix)
 
@@ -256,12 +278,17 @@ class GitFlow:
         active_branch = self.active_branch()
         hotfix_prefix = self.hotfix_branch_prefix()
         release_prefix = self.release_branch_prefix()
+        support_prefix = self.support_branch_prefix()
         logger = self.logger()
 
         if release_candidate == '':
             logger.debug('No release candidate provided.')
             return
-        elif not active_branch.startswith(hotfix_prefix) and not active_branch.startswith(release_prefix):
+        elif (
+            not active_branch.startswith(hotfix_prefix)
+            and not active_branch.startswith(release_prefix)
+            and not active_branch.startswith(support_prefix)
+        ):
             logger.debug('Not a PR for a hotfix or release branch.')
             return
 
@@ -300,12 +327,7 @@ class GitFlow:
             sys.exit(1)
 
         logger.debug(f'Creating a branch from {self.main_branch_name()} ({source_sha}).')
-        api.git.create_ref(
-            self.owner,
-            self.repo,
-            ref=f'refs/heads/{branch_name}',
-            sha=source_sha
-        )
+        api.git.create_ref(self.owner, self.repo, ref=f'refs/heads/{branch_name}', sha=source_sha)
         logger.info(f'Successfully created branch "{branch_name}".')
 
     def create_pull_request(self, base_branch: str, head_branch: str) -> None:
@@ -324,9 +346,9 @@ class GitFlow:
 
         for pr in all_open_prs:
             if (
-                pr.base.ref == base_branch and
-                pr.head.ref == head_branch and
-                pr.head.repo.full_name == self.github_repo()
+                pr.base.ref == base_branch
+                and pr.head.ref == head_branch
+                and pr.head.repo.full_name == self.github_repo()
             ):
                 logger.info(f'A pull request already exists to merge {head_branch} into {base_branch}.')
                 return
@@ -339,14 +361,22 @@ class GitFlow:
         nltk.download('punkt_tab')
         body = nltk.word_tokenize(body)
         body = ' '.join(body)
-        api.pulls.create(
+        pr = api.pulls.create(
             self.owner,
             self.repo,
             title=f'Post Release {self.release_candidate()}',
             head=head_branch,
             base=base_branch,
-            body=body
+            body=body,
         )
+
+        if self.post_release_pr_assignees():
+            api.issues.add_assignees(
+                self.owner,
+                self.repo,
+                pr.number,
+                assignees=self.post_release_pr_assignees(),
+            )
 
     def create_tag(self, tag_name: str) -> None:
         """
@@ -369,16 +399,11 @@ class GitFlow:
                 tag=tag_name,
                 object=os.getenv('GITHUB_SHA'),
                 type='commit',
-                message=tag_name
+                message=tag_name,
             )
-            api.git.create_ref(
-                self.owner,
-                self.repo,
-                ref=f'refs/tags/{tag_name}',
-                sha=tag_response.sha
-            )
+            api.git.create_ref(self.owner, self.repo, ref=f'refs/tags/{tag_name}', sha=tag_response.sha)
 
-    def develop_branch_name(self, develop_branch_name: str = None) -> str:
+    def develop_branch_name(self, develop_branch_name: str | None = None) -> str:
         """
         Get or set the develop branch name.
 
@@ -400,7 +425,7 @@ class GitFlow:
 
         return self._branch['develop']
 
-    def event_name(self, event_name: str = None) -> str:
+    def event_name(self, event_name: str | None = None) -> str:
         """
         Get or set the event name.
 
@@ -424,7 +449,7 @@ class GitFlow:
 
         return self._event_name
 
-    def feature_branch_prefix(self, feature_branch_prefix: str = None) -> str:
+    def feature_branch_prefix(self, feature_branch_prefix: str | None = None) -> str:
         """
         Get or set the feature branch prefix.
 
@@ -458,7 +483,7 @@ class GitFlow:
 
         return logging.INFO
 
-    def github_repo(self, github_repo: str = None) -> str:
+    def github_repo(self, github_repo: str | None = None) -> str:
         """
         Get or set the GitHub repo name.
 
@@ -480,7 +505,7 @@ class GitFlow:
 
         return self._github_repo
 
-    def hotfix_branch_prefix(self, hotfix_branch_prefix: str = None) -> str:
+    def hotfix_branch_prefix(self, hotfix_branch_prefix: str | None = None) -> str:
         """
         Get or set the hotfix branch prefix.
 
@@ -523,10 +548,7 @@ class GitFlow:
 
     def is_push_to_main(self) -> bool:
         """Return True if the GitHub action is due to a push to the main branch."""
-        if self.event_name() == 'push' and self.active_branch() == self.main_branch_name():
-            return True
-
-        return False
+        return bool(self.event_name() == 'push' and self.active_branch() == self.main_branch_name())
 
     def is_tag_present(self, tag_name: str) -> bool:
         """
@@ -550,7 +572,7 @@ class GitFlow:
 
         return False
 
-    def logger(self, logger: logging.Logger = None) -> logging.Logger:
+    def logger(self, logger: logging.Logger | None = None) -> logging.Logger:
         """
         Get or set the logger for the Git Flow class.
 
@@ -569,7 +591,7 @@ class GitFlow:
 
         return self._logger
 
-    def main_branch_name(self, main_branch_name: str = None) -> str:
+    def main_branch_name(self, main_branch_name: str | None = None) -> str:
         """
         Get or set the main branch name.
 
@@ -591,6 +613,30 @@ class GitFlow:
 
         return self._branch['main']
 
+    def post_release_pr_assignees(self, post_release_pr_assignees: str = '') -> list[str]:
+        """
+        Get or set who the assignees of any post-release/hotfix PR.
+
+        Parameters
+        ----------
+        post_release_pr_assignees : str, optional
+            A comma separated list of assignees or blank of nobody is to be
+            assigned, by default ''.
+
+        Returns
+        -------
+        list[str]
+            The list of assignees.
+        """
+        if post_release_pr_assignees:
+            for assignee in post_release_pr_assignees.split(','):
+                assignee = assignee.strip()
+
+                if assignee:
+                    self._post_release_pr_assignees.append(assignee)
+
+        return self._post_release_pr_assignees
+
     def push_to_main(self) -> bool:
         """Run processes after pushing to main."""
         logger = self.logger()
@@ -605,7 +651,7 @@ class GitFlow:
         self.create_branch(branch_name)
         self.create_pull_request(self.develop_branch_name(), branch_name)
 
-    def release_branch_prefix(self, release_branch_prefix: str = None) -> str:
+    def release_branch_prefix(self, release_branch_prefix: str | None = None) -> str:
         """
         Get or set the release branch prefix.
 
@@ -621,7 +667,7 @@ class GitFlow:
         """
         return self.branch_prefix('release', release_branch_prefix)
 
-    def release_candidate(self, release_candidate: str = None) -> str:
+    def release_candidate(self, release_candidate: str | None = None) -> str:
         """
         Get or set the release candidate.
 
@@ -643,7 +689,7 @@ class GitFlow:
 
         return self._release_candidate
 
-    def status(self, status: bool = None) -> bool:
+    def status(self, status: bool | None = None) -> bool:
         """
         Get or set the status.
 
@@ -667,7 +713,7 @@ class GitFlow:
 
         return self._status
 
-    def support_branch_prefix(self, support_branch_prefix: str = None) -> str:
+    def support_branch_prefix(self, support_branch_prefix: str | None = None) -> str:
         """
         Get or set the support branch prefix.
 
@@ -683,7 +729,7 @@ class GitFlow:
         """
         return self.branch_prefix('support', support_branch_prefix)
 
-    def version_tag_prefix(self, version_tag_prefix: str = None) -> str:
+    def version_tag_prefix(self, version_tag_prefix: str | None = None) -> str:
         """
         Get or set the version tag prefix.
 
@@ -712,7 +758,10 @@ if __name__ == '__main__':
     prefixes = sys.argv[3:8]
     version_tag_prefix = sys.argv[8]
     release_candidate = sys.argv[9]
-    gitflow = GitFlow(main_branch, develop_branch, version_tag_prefix, release_candidate, *prefixes)
+    post_release_pr_assignees = sys.argv[10]
+    gitflow = GitFlow(
+        main_branch, develop_branch, version_tag_prefix, release_candidate, post_release_pr_assignees, *prefixes
+    )
 
     try:
         if gitflow.is_ok():

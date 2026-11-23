@@ -1,9 +1,36 @@
 # Changelog
 
 
-## Unreleased
+## 1.1.2 (2026-11-16)
 
 ### Fix
+
+* Automate release creation on tag push. [Ben Dalling]
+
+* Implement and document support branches. [Ben Dalling]
+
+
+## 1.1.1 (2026-11-14)
+
+### Fix
+
+* Correct GhApi instance creation. [Ben Dalling]
+
+
+## 1.1.0 (2026-11-13)
+
+### Features
+
+* Allow a post-release PR to have assignees. [Ben Dalling]
+
+
+## 1.0.9 (2026-11-12)
+
+### Fix
+
+* Add unit tests. [Ben Dalling]
+
+* Migrate from flake8/radon to ruff. [Ben Dalling]
 
 * Update Python requirements. [Ben Dalling]
 
